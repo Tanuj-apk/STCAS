@@ -7,6 +7,7 @@
 #include "radio.h"
 #include <stdio.h>
 #include "SMOCIP.h"
+#include "pdi_can.h"
 #include "NMS.h"
 #include "datalogging.h"
 
@@ -32,6 +33,8 @@ volatile uint32_t can_rx_read_failures = 0U;
 volatile uint32_t can1_tx_reject_count = 0U;
 volatile uint32_t can2_tx_reject_count = 0U;
 volatile uint32_t can_dual_tx_reject_count = 0U;
+volatile uint32_t can1_busoff_count = 0U;
+volatile uint32_t can2_busoff_count = 0U;
 
 /* ============================================================
  *  HELPERS
@@ -79,6 +82,38 @@ uint8_t can_transmit_redundant(uint32_t message_box, const uint8_t data[8])
     return accepted;
 }
 
+/* ============================================================
+ *  BUS-OFF RECOVERY
+ *  On bus-off the DCAN sets CTL.Init and leaves the bus. Auto bus-on
+ *  (ABO) is off in HALCoGen, so without this the node stays off until
+ *  reset. Clearing Init restarts it: the DCAN waits 129 x 11 recessive
+ *  bits, then rejoins. Pending TX requests are kept.
+ *  CTL is checked instead of ES because reading ES clears its flags.
+ * ============================================================ */
+static uint8_t can_busoff_recover(canBASE_t *node)
+{
+    if ((node->CTL & 0x00000001U) == 0U)
+    {
+        return 0U;
+    }
+
+    node->CTL &= ~(uint32)0x00000041U;   /* clear Init and CCE */
+    return 1U;
+}
+
+void can_busoff_recovery_poll(void)
+{
+    if (can_busoff_recover(canREG1) != 0U)
+    {
+        can1_busoff_count++;
+    }
+
+    if (can_busoff_recover(canREG2) != 0U)
+    {
+        can2_busoff_count++;
+    }
+}
+
 uint32_t can_get_local_tx_id(uint32_t base_can_id)
 {
     uint32_t device_offset = 0U;
@@ -90,6 +125,40 @@ uint32_t can_get_local_tx_id(uint32_t base_can_id)
     }
 
     return base_can_id + device_offset;
+}
+
+/* ============================================================
+ *  PDI MAILBOXES (not in HALCoGen, which sets up MB1-25)
+ *  MB26 TX : PDI telegram fragments, 0x240 + CPU offset
+ *  MB27 RX : PDI ACK and PDI telegram fragments from Ethernet TIVA, 0x244
+ *  Same register format as the HALCoGen boxes in can.c.
+ * ============================================================ */
+static void can_init_pdi_mailboxes(canBASE_t *node, uint32_t tx_id)
+{
+    while ((node->IF1STAT & 0x80U) == 0x80U)
+    {
+    } /* Wait */
+
+    node->IF1MSK  = 0xC0000000U | 0x000007FFU;
+    node->IF1ARB  = 0x80000000U | 0x40000000U | 0x20000000U | (tx_id & 0x1FFFFFFFU);
+    node->IF1MCTL = 0x00001000U | 8U;                    /* UMask, DLC 8 */
+    node->IF1CMD  = (uint8)0xF8U;
+    node->IF1NO   = (uint8)canMESSAGE_BOX26;
+
+    while ((node->IF1STAT & 0x80U) == 0x80U)
+    {
+    } /* Wait */
+
+    node->IF1MSK  = 0xC0000000U | 0x000007FFU;
+    node->IF1ARB  = 0x80000000U | 0x40000000U | (PDI_CAN_ACK_CAN_ID & 0x1FFFFFFFU);
+    node->IF1MCTL = 0x00001000U | 0x00000400U | 8U;      /* UMask, RxIE, DLC 8 */
+    node->IF1CMD  = (uint8)0xF8U;
+    node->IF1NO   = (uint8)canMESSAGE_BOX27;
+
+    while ((node->IF1STAT & 0x80U) == 0x80U)
+    {
+    } /* Wait */
+
 }
 
 /* ============================================================
@@ -156,6 +225,9 @@ void can_configure_device_ids(void)
                 0x60000000U | (SMOCIP_TX_CAN_ID + device_offset));
     canUpdateID(canREG2, canMESSAGE_BOX21,
                 0x60000000U | (SMOCIP_TX_CAN_ID + device_offset));
+
+    can_init_pdi_mailboxes(canREG1, PDI_CAN_TX_CAN_ID + device_offset);
+    can_init_pdi_mailboxes(canREG2, PDI_CAN_TX_CAN_ID + device_offset);
 }
 
 /* ============================================================
@@ -281,6 +353,21 @@ void can_if_process_rx(uint32_t can_id, uint8_t *data, can_source_t can_source)
         else
         {
             radio_rx_handle(can_id, data);
+        }
+        return;
+    }
+    /* ---------- PDI FROM ETHERNET TIVA ---------- */
+    //! 0x244: PDI telegram fragment (byte 0 low nibble = PKT_TYPE 1)
+    //!        or ACK of our telegram (byte 0 = 0x02)
+    if (can_id == PDI_CAN_ACK_CAN_ID)
+    {
+        if ((data[0] & 0x0FU) == PDI_CAN_PKT_TYPE)
+        {
+            pdi_can_rx_handle(can_id, data);
+        }
+        else
+        {
+            pdi_can_ack_rx_handle(can_id, data);
         }
         return;
     }
@@ -414,6 +501,7 @@ void canMessageNotification(canBASE_t *node, uint32_t messageBox)
     case canMESSAGE_BOX22:
     case canMESSAGE_BOX24:
     case canMESSAGE_BOX25:
+    case canMESSAGE_BOX27:   /* PDI ACK + PDI telegram from TIVA, 0x244 */
         can_rx_queue_push_isr(node, messageBox);
         break;
 

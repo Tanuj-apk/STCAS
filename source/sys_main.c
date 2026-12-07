@@ -68,6 +68,8 @@
 #include "het.h"
 #include "input_card.h"
 #include "SMOCIP.h"
+#include "pdi_can.h"
+#include "pdi_app.h"
 #include "spi.h"
 #include "hcms3902.h"
 #include "NMS.h"
@@ -209,9 +211,6 @@ static void Read_CPU_Device_ID(void)
     id_lsb = (uint8_t)gioGetBit(gioPORTA, 3U);
     id_msb = (uint8_t)gioGetBit(gioPORTA, 4U);
 
-    id_lsb = 1;
-    id_msb = 0;
-
     g_device_id = (uint8_t)(((id_msb << 1U) | id_lsb) +
                             CPU_DEVICE_ID_MIN);
 }
@@ -243,6 +242,7 @@ void KavachInit(void)
     _enable_IRQ();
     canInit();
     can_configure_device_ids();
+    pdi_app_init(NULL);         /* TODO: pass the KAVACH application callbacks */
     canEnableErrorNotification(canREG1);
     canEnableErrorNotification(canREG2);
     //LED STATUS INIT
@@ -260,7 +260,7 @@ void KavachInit(void)
     /* Send welcome (over GPS1 SCI for debug) */
     sciSend(GPS1_SCI, sizeof(msg) - 1U, msg);
 
-    /* Start first RX on both (HAL u                         ses same rx_byte global) */
+    /* Start first RX on both (HAL uses same rx_byte global) */
     sciReceive(GPS1_SCI, 1U, (uint8 *)&rx_byte);
     sciReceive(GPS2_SCI, 1U, (uint8 *)&rx_byte);
 
@@ -299,6 +299,9 @@ void v_5msTasks(void)
     radio_tx_process();
     smocip_ack_process();
     smocip_tx_process();
+    pdi_app_process();          /* decides which PDI telegram is due */
+    pdi_can_ack_process();
+    pdi_can_tx_process();
     nms_ack_process();
     nms_tx_process();
 }
@@ -402,6 +405,8 @@ void v_1sTasks(void)
     uint16_t event_log_input_count;
     uint16_t event_log_input_index;
     uint16_t event_log_logical_id;
+
+    can_busoff_recovery_poll();
 
     event_log_snapshot_timer++;
     if(event_log_snapshot_timer >= EVENT_LOG_SNAPSHOT_PERIOD_SEC)
