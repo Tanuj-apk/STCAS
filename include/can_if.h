@@ -38,6 +38,8 @@ extern uint8_t g_device_id;
 extern volatile uint32_t can1_tx_reject_count;
 extern volatile uint32_t can2_tx_reject_count;
 extern volatile uint32_t can_dual_tx_reject_count;
+extern volatile uint32_t can1_busoff_count;        /* bus-off recoveries on CAN1 */
+extern volatile uint32_t can2_busoff_count;        /* bus-off recoveries on CAN2 */
 
 /* ============================================================
  * CPU UNIVERSAL ACK STATUS
@@ -164,6 +166,7 @@ extern volatile uint32_t can_rx_read_failures;
 uint8_t can_transmit_redundant(uint32_t message_box, const uint8_t data[8]);
 uint32_t can_get_local_tx_id(uint32_t base_can_id);
 void can_configure_device_ids(void);
+void can_busoff_recovery_poll(void);   /* 1 s task: put a bus-off node back on the bus */
 void send_cpu_startup_can(void);
 void send_cpu_time_can(void);
 void send_cpu_heartbeat_can(void);

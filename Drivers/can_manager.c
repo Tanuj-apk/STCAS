@@ -92,7 +92,7 @@ static const can_device_t can_devices[CAN_DEVICE_COUNT] =
     {0x89U, 0x0C6U, "NMS",         1U,  0U},
     {0x8AU, 0x0C7U, "KMS",         1U,  0U},
 
-    {0x8BU, 0x0C8U, "ADJ STCAS1",  1U,  0U},
+    {0x8BU, 0x0C8U, "ADJ STCAS1",  1U,  0U},   // first is startup and second is heartbeat
     {0x8CU, 0x0C9U, "ADJ STCAS2",  1U,  0U},
 
     {0x8DU, 0x0CAU, "INPUT CARD1", 1U,  1U},
