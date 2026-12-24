@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include "SMOCIP.h"
 #include "pdi_can.h"
+#include "EI.h"
 #include "NMS.h"
 #include "datalogging.h"
 
@@ -133,27 +134,28 @@ uint32_t can_get_local_tx_id(uint32_t base_can_id)
  *  MB27 RX : PDI ACK and PDI telegram fragments from Ethernet TIVA, 0x244
  *  Same register format as the HALCoGen boxes in can.c.
  * ============================================================ */
-static void can_init_pdi_mailboxes(canBASE_t *node, uint32_t tx_id)
+static void can_init_mailboxes(canBASE_t *node, uint32_t tx_id, uint32_t rx_id,
+                               uint8 tx_box, uint8 rx_box, uint32_t id_mask)
 {
     while ((node->IF1STAT & 0x80U) == 0x80U)
     {
     } /* Wait */
 
-    node->IF1MSK  = 0xC0000000U | 0x000007FFU;
+    node->IF1MSK  = 0xC0000000U | id_mask;
     node->IF1ARB  = 0x80000000U | 0x40000000U | 0x20000000U | (tx_id & 0x1FFFFFFFU);
     node->IF1MCTL = 0x00001000U | 8U;                    /* UMask, DLC 8 */
     node->IF1CMD  = (uint8)0xF8U;
-    node->IF1NO   = (uint8)canMESSAGE_BOX26;
+    node->IF1NO   = tx_box;
 
     while ((node->IF1STAT & 0x80U) == 0x80U)
     {
     } /* Wait */
 
-    node->IF1MSK  = 0xC0000000U | 0x000007FFU;
-    node->IF1ARB  = 0x80000000U | 0x40000000U | (PDI_CAN_ACK_CAN_ID & 0x1FFFFFFFU);
+    node->IF1MSK  = 0xC0000000U | id_mask;
+    node->IF1ARB  = 0x80000000U | 0x40000000U | (rx_id & 0x1FFFFFFFU);
     node->IF1MCTL = 0x00001000U | 0x00000400U | 8U;      /* UMask, RxIE, DLC 8 */
     node->IF1CMD  = (uint8)0xF8U;
-    node->IF1NO   = (uint8)canMESSAGE_BOX27;
+    node->IF1NO   = rx_box;
 
     while ((node->IF1STAT & 0x80U) == 0x80U)
     {
@@ -226,8 +228,15 @@ void can_configure_device_ids(void)
     canUpdateID(canREG2, canMESSAGE_BOX21,
                 0x60000000U | (SMOCIP_TX_CAN_ID + device_offset));
 
-    can_init_pdi_mailboxes(canREG1, PDI_CAN_TX_CAN_ID + device_offset);
-    can_init_pdi_mailboxes(canREG2, PDI_CAN_TX_CAN_ID + device_offset);
+    can_init_mailboxes(canREG1, PDI_CAN_TX_CAN_ID + device_offset, PDI_CAN_ACK_CAN_ID,
+                       canMESSAGE_BOX26, canMESSAGE_BOX27, 0x7FFU);
+    can_init_mailboxes(canREG2, PDI_CAN_TX_CAN_ID + device_offset, PDI_CAN_ACK_CAN_ID,
+                       canMESSAGE_BOX26, canMESSAGE_BOX27, 0x7FFU);
+    /* EI: MB28 CPU TX, MB29 exact extended-ID RX (data and ACK). */
+    can_init_mailboxes(canREG1, EI_TX_BASE_ID + device_offset, EI_RX_ID,
+                       canMESSAGE_BOX28, canMESSAGE_BOX29, 0x1FFFFFFFU);
+    can_init_mailboxes(canREG2, EI_TX_BASE_ID + device_offset, EI_RX_ID,
+                       canMESSAGE_BOX28, canMESSAGE_BOX29, 0x1FFFFFFFU);
 }
 
 /* ============================================================
@@ -295,6 +304,11 @@ void send_cpu_universal_ack(uint16_t peripheral_can_id, uint8_t action_type, uin
  * ============================================================ */
 void can_if_process_rx(uint32_t can_id, uint8_t *data, can_source_t can_source)
 {
+    if (can_id == EI_RX_ID)
+    {
+        ei_can_rx(data, can_source);
+        return;
+    }
     /* ---------- STARTUP ACK ---------- */
     if (can_startup_in_progress())
     {
@@ -481,6 +495,13 @@ static inline void can_rx_queue_push_isr(canBASE_t *node, uint32_t messageBox)
         can_rx_message_lost++;
     }
 
+    /* canGetData copies only DLC bytes. Never publish a short EI frame
+     * with stale bytes from an older queue entry. */
+    if ((messageBox == canMESSAGE_BOX29) && ((node->IF2MCTL & 0xFU) != 8U))
+    {
+        can_rx_read_failures++;
+        return;
+    }
     /* Publish the entry only after all fields have been written. */
     can_rx_head = next_head;
 }
@@ -502,6 +523,7 @@ void canMessageNotification(canBASE_t *node, uint32_t messageBox)
     case canMESSAGE_BOX24:
     case canMESSAGE_BOX25:
     case canMESSAGE_BOX27:   /* PDI ACK + PDI telegram from TIVA, 0x244 */
+    case canMESSAGE_BOX29:   /* EI ACK + EI telegram from TIVA, 0x254 */
         can_rx_queue_push_isr(node, messageBox);
         break;
 

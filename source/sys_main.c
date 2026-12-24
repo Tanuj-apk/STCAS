@@ -69,6 +69,7 @@
 #include "input_card.h"
 #include "SMOCIP.h"
 #include "pdi_can.h"
+#include "EI.h"
 #include "pdi_app.h"
 #include "spi.h"
 #include "hcms3902.h"
@@ -302,6 +303,7 @@ void v_5msTasks(void)
     pdi_app_process();          /* decides which PDI telegram is due */
     pdi_can_ack_process();
     pdi_can_tx_process();
+    ei_can_process();
     nms_ack_process();
     nms_tx_process();
 }
