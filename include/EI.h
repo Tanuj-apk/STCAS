@@ -10,6 +10,8 @@
 #define EI_RX_ID      0x254U  /* both ACK and telegram */
 #define EI_HEADER_LEN 43U     /* protocol, LE type, sender[20], receiver[20] */
 #define EI_MAX_LEN    (63U * 6U)
+#define EI_TX_DEPTH   8U
+#define EI_MAX_RETRIES 3U
 
 typedef enum {
     EI_IDLE, EI_SENDING, EI_WAIT_ACK, EI_OK, EI_REJECTED,
@@ -26,6 +28,8 @@ typedef struct {
 } ei_telegram_t;
 
 extern volatile ei_tx_state_t ei_tx_state;
+extern volatile uint32_t ei_tx_pending, ei_ack_ok, ei_retries, ei_failed;
+extern volatile uint32_t ei_ack_busy, ei_duplicates, ei_ack_sent, ei_frame_timeouts;
 extern volatile uint32_t ei_rx_count, ei_rx_errors, ei_rx_overruns;
 
 /* Isolated Python/UDP bench only. Never a RaSTA or operational ready flag. */
@@ -40,6 +44,8 @@ typedef enum {
 extern volatile ei_pdi_state_t ei_pdi_state;
 extern volatile uint32_t ei_pdi_reports, ei_pdi_attempts;
 extern volatile bool ei_pdi_restart;
+/* CCS bench fault injection: discard N matching incoming/outgoing OK ACKs. */
+extern volatile uint32_t ei_test_skip_ack_rx, ei_test_skip_ack_tx;
 #endif
 
 /* Foreground only. Supply complete Annexure-K
