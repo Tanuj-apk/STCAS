@@ -15,11 +15,25 @@
 volatile ei_tx_state_t ei_tx_state = EI_IDLE;
 volatile uint32_t ei_rx_count, ei_rx_errors, ei_rx_overruns;
 
-static struct {
+volatile uint32_t ei_tx_pending, ei_ack_ok, ei_retries, ei_failed;
+volatile uint32_t ei_ack_busy, ei_duplicates, ei_ack_sent, ei_frame_timeouts;
+volatile uint32_t ei_tx_full, ei_ack_ignored;
+#if EI_PDI_BENCH
+volatile uint32_t ei_test_skip_ack_rx, ei_test_skip_ack_tx;
+static ei_tx_state_t bench_result;
+static bool bench_enqueue;
+#endif
+typedef struct {
     uint8_t bytes[EI_MAX_LEN];
-    uint8_t total, next;
+    uint8_t total, next, retries;
+    bool active, bench;
     uint32_t since;
-} tx;
+} ei_tx_t;
+static ei_tx_t tx_queue[EI_TX_DEPTH];
+static unsigned tx_head;
+static uint8_t previous[EI_MAX_LEN];
+static uint16_t previous_len;
+static uint32_t previous_ms;
 
 typedef struct {
     uint8_t bytes[EI_MAX_LEN];
@@ -65,46 +79,56 @@ static uint16_t rx_length(uint16_t type)
     }
 }
 
-static bool available(void)
+static ei_tx_t *reserve_tx(void)
 {
-    return ei_tx_state != EI_SENDING && ei_tx_state != EI_WAIT_ACK;
+    if (ei_tx_pending == EI_TX_DEPTH) {
+        ++ei_tx_full;
+        return NULL;
+    }
+    return &tx_queue[(tx_head + ei_tx_pending) % EI_TX_DEPTH];
 }
 
-static void start_tx(uint16_t length)
+static void start_tx(ei_tx_t *tx, uint16_t length)
 {
-    tx.total = (uint8_t)((length + EI_FRAGMENT - 1U) / EI_FRAGMENT);
-    memset(tx.bytes + length, 0, tx.total * EI_FRAGMENT - length);
-    tx.next = 0U;
-    tx.since = system_ms;
-    ei_tx_state = EI_SENDING;
+    tx->total = (uint8_t)((length + EI_FRAGMENT - 1U) / EI_FRAGMENT);
+    memset(tx->bytes + length, 0, tx->total * EI_FRAGMENT - length);
+    tx->next = tx->retries = 0U;
+    tx->active = false;
+#if EI_PDI_BENCH
+    tx->bench = bench_enqueue;
+    if (bench_enqueue) bench_result = EI_SENDING;
+#endif
+    if (++ei_tx_pending == 1U) ei_tx_state = EI_SENDING;
 }
 
 bool ei_send_raw(const uint8_t *telegram, uint16_t length)
 {
-    if (!available() || !telegram || length < EI_HEADER_LEN ||
+    ei_tx_t *tx = reserve_tx();
+    if (!tx || !telegram || length < EI_HEADER_LEN ||
         length > EI_MAX_LEN || telegram[0] != 0xC0U ||
         tx_length(type_of(telegram)) != length)
         return false;
-    memcpy(tx.bytes, telegram, length);
-    start_tx(length);
+    memcpy(tx->bytes, telegram, length);
+    start_tx(tx, length);
     return true;
 }
 
 bool ei_send(uint16_t type, const uint8_t sender[20], const uint8_t receiver[20],
              const uint8_t *payload, uint16_t payload_length)
 {
-    if (!available() || !sender || !receiver || (payload_length && !payload) ||
+    ei_tx_t *tx = reserve_tx();
+    if (!tx || !sender || !receiver || (payload_length && !payload) ||
         payload_length > EI_MAX_LEN - EI_HEADER_LEN ||
         tx_length(type) != EI_HEADER_LEN + payload_length)
         return false;
-    tx.bytes[0] = 0xC0U;
-    tx.bytes[1] = (uint8_t)type;
-    tx.bytes[2] = (uint8_t)(type >> 8);
-    memcpy(tx.bytes + 3, sender, 20);
-    memcpy(tx.bytes + 23, receiver, 20);
+    tx->bytes[0] = 0xC0U;
+    tx->bytes[1] = (uint8_t)type;
+    tx->bytes[2] = (uint8_t)(type >> 8);
+    memcpy(tx->bytes + 3, sender, 20);
+    memcpy(tx->bytes + 23, receiver, 20);
     if (payload_length)
-        memcpy(tx.bytes + EI_HEADER_LEN, payload, payload_length);
-    start_tx((uint16_t)(EI_HEADER_LEN + payload_length));
+        memcpy(tx->bytes + EI_HEADER_LEN, payload, payload_length);
+    start_tx(tx, (uint16_t)(EI_HEADER_LEN + payload_length));
     return true;
 }
 
@@ -167,7 +191,7 @@ static void bench_process(void)
     /* Scheduler runs after the CPU startup poll. One attempt per boot;
      * write ei_pdi_restart=true in CCS to repeat from a terminal state. */
     if (ei_pdi_state == PDI_IDLE || ei_pdi_state >= PDI_BENCH_DONE) {
-        if (!available() || (ei_pdi_state != PDI_IDLE && !ei_pdi_restart))
+        if (ei_tx_pending || (ei_pdi_state != PDI_IDLE && !ei_pdi_restart))
             return;
         ei_pdi_restart = false;
         version_ok = reports_done = false;
@@ -182,9 +206,9 @@ static void bench_process(void)
         ei_pdi_state = PDI_TIMEOUT;
         return;
     }
-    if (!available())
+    if (bench_result == EI_SENDING)
         return;
-    if (ei_tx_state != EI_OK)
+    if (bench_result != EI_OK)
         ei_pdi_state = PDI_LINK_ERROR;
     else if (ei_pdi_state == PDI_VERSION && version_ok)
         ei_pdi_state = ei_send(0x21U, local_id, peer_id, NULL, 0U)
@@ -307,6 +331,11 @@ static void sync_station(void)
         EiStation.revision == hdr.revision) return;
     /* No queued reports or partial frames may cross station revisions. */
     head = count = 0U;
+    previous_len = 0U;
+    if (bound) {
+        ei_tx_pending = 0U;
+        ei_tx_state = EI_IDLE;
+    }
     memset(streams, 0, sizeof streams);
     memset((void *)&EiStation, 0, sizeof EiStation);
     memset((void *)&SignalStatus, 0, sizeof SignalStatus);
@@ -318,7 +347,6 @@ static void sync_station(void)
     if (bound) {
         ei_pdi_state = PDI_LINK_ERROR;
         ei_pdi_reports = 0U;
-        ei_tx_state = EI_IDLE;
     }
 #endif
     bound = active;
@@ -331,49 +359,88 @@ static void sync_station(void)
 }
 static void process_status_queue(void);
 
-/* One fragment per scheduler call. An ACK has no transaction number;
- * do not automatically replay a command after an ambiguous timeout. */
+static void finish_tx(ei_tx_state_t result)
+{
+#if EI_PDI_BENCH
+    if (tx_queue[tx_head].bench) bench_result = result;
+#endif
+    if (result == EI_OK) ++ei_ack_ok;
+    else ++ei_failed;
+    tx_head = (tx_head + 1U) % EI_TX_DEPTH;
+    ei_tx_state = --ei_tx_pending ? EI_SENDING : result;
+}
+
+static void retry_or_drop(ei_tx_t *tx)
+{
+    if (tx->retries >= EI_MAX_RETRIES) {
+        finish_tx(EI_TIMEOUT);
+        return;
+    }
+    ++ei_retries;
+    ++tx->retries;
+    tx->next = 0U;
+    tx->active = false;
+    ei_tx_state = EI_SENDING;
+}
+
+/* Only the head owns a timer. One fragment per 5 ms task invocation. */
 void ei_can_process(void)
 {
     uint8_t frame[8];
-    uint32_t elapsed;
+    ei_tx_t *tx;
     sync_station();
     process_status_queue();
 #if EI_PDI_BENCH
-    if (EiStation.ready) bench_process();
+    if (EiStation.ready) {
+        bench_enqueue = true;
+        bench_process();
+        bench_enqueue = false;
+    }
 #endif
-    elapsed = system_ms - tx.since;
+    if (!ei_tx_pending) return;
+    tx = &tx_queue[tx_head];
     if (ei_tx_state == EI_WAIT_ACK) {
-        if (elapsed >= EI_ACK_MS)
-            ei_tx_state = EI_TIMEOUT;
+        if (system_ms - tx->since >= EI_ACK_MS) retry_or_drop(tx);
         return;
     }
-    if (ei_tx_state != EI_SENDING)
-        return;
-    if (elapsed >= EI_FRAME_MS) {
-        ei_tx_state = EI_TIMEOUT;
-        return;
+    if (!tx->active) {
+        tx->active = true;
+        tx->since = system_ms;
     }
-    frame[0] = (uint8_t)((tx.total << 4) | EI_TYPE);
-    frame[1] = (uint8_t)((tx.next << 2) | (tx.total >> 4));
-    memcpy(frame + 2, tx.bytes + tx.next * EI_FRAGMENT, EI_FRAGMENT);
+    frame[0] = (uint8_t)((tx->total << 4) | EI_TYPE);
+    frame[1] = (uint8_t)((tx->next << 2) | (tx->total >> 4));
+    memcpy(frame + 2, tx->bytes + tx->next * EI_FRAGMENT, EI_FRAGMENT);
     if (can_transmit_redundant(canMESSAGE_BOX28, frame) != 0U) {
-        tx.since = system_ms;
-        if (++tx.next == tx.total)
-            ei_tx_state = EI_WAIT_ACK;
+        tx->since = system_ms;
+        if (++tx->next == tx->total) ei_tx_state = EI_WAIT_ACK;
+    } else if (system_ms - tx->since >= EI_FRAME_MS) {
+        ++ei_frame_timeouts;
+        retry_or_drop(tx);
     }
 }
 
 static void handle_ack(const uint8_t *f)
 {
-    static const ei_tx_state_t result[] = {EI_OK, EI_REJECTED, EI_INVALID, EI_BUSY};
     uint16_t id = (uint16_t)(((uint16_t)f[0] << 8) | f[1]);
-    if (ei_tx_state == EI_WAIT_ACK && id == can_get_local_tx_id(EI_TX_BASE_ID) &&
-        f[2] == EI_TYPE && f[3] < 4U && !(f[4] | f[5] | f[6] | f[7]))
-        ei_tx_state = result[f[3]];
+    if (ei_tx_state != EI_WAIT_ACK || id != can_get_local_tx_id(EI_TX_BASE_ID) ||
+        f[2] != EI_TYPE || (f[4] | f[5] | f[6] | f[7])) {
+        ++ei_ack_ignored;
+        return;
+    }
+    switch (f[3]) {
+    case 0:
+#if EI_PDI_BENCH
+        if (ei_test_skip_ack_rx) { --ei_test_skip_ack_rx; return; }
+#endif
+        finish_tx(EI_OK);
+        break;
+    case 1: finish_tx(EI_REJECTED); break;
+    case 2: finish_tx(EI_INVALID); break;
+    default: ++ei_ack_busy; break; /* leave timer running */
+    }
 }
 
-static void publish(const ei_stream_t *s, can_source_t source)
+static uint8_t publish(const ei_stream_t *s, can_source_t source)
 {
     uint16_t padded = (uint16_t)(s->total * EI_FRAGMENT);
     uint16_t type = type_of(s->bytes);
@@ -388,32 +455,41 @@ static void publish(const ei_stream_t *s, can_source_t source)
         length = padded;
     if (length < EI_HEADER_LEN || length > padded || padded - length >= 6) {
         ei_rx_errors++;
-        return;
+        return 2U;
     }
     for (i = length; i < padded; ++i) {
         if (s->bytes[i] != 0U) {
             ei_rx_errors++;
-            return;
+            return 2U;
         }
+    }
+    /* No transaction ID on this link. Bound exact duplicate suppression
+     * to one retry train; never refresh station age on a replay. */
+    if (length == previous_len && system_ms - previous_ms < 500U &&
+        !memcmp(previous, s->bytes, length)) {
+        ++ei_duplicates;
+        return 0U;
     }
     if (type >= 0x41U && type <= 0x45U) {
         if (!EiStation.ready) {
             ++ei_station_errors;
-            return;
+            return 2U;
         }
         slot = station_slot(type, s->bytes + EI_HEADER_LEN);
         if (slot < 0) {
             ++ei_unknown_ids;
-            return;
+            return 1U;
         }
     }
 #if EI_PDI_BENCH
+    if (memcmp(s->bytes + 3, peer_id, 20) || memcmp(s->bytes + 23, local_id, 20))
+        return 1U;
     if (bench_receive(s->bytes, type))
-        return;
+        return 0U;
 #endif
     if (count == EI_QUEUE_SIZE) {
         ei_rx_overruns++;
-        return;
+        return 3U;
     }
     out = &queue[(head + count) % EI_QUEUE_SIZE];
     out->type = type;
@@ -424,6 +500,7 @@ static void publish(const ei_stream_t *s, can_source_t source)
     memcpy(out->bytes, s->bytes, length);
     ++count;
     ei_rx_count++;
+    return 0U;
 }
 
 void ei_can_rx(const uint8_t frame[8], can_source_t source)
@@ -458,8 +535,24 @@ void ei_can_rx(const uint8_t frame[8], can_source_t source)
     memcpy(s->bytes + index * EI_FRAGMENT, frame + 2, EI_FRAGMENT);
     s->last = now;
     if (++s->next == total) {
+        uint8_t status;
         s->next = 0U;
-        publish(s, source);
+        status = publish(s, source);
+        if (status == 0U) {
+            uint16_t len = rx_length(type_of(s->bytes));
+            if (!len) len = (uint16_t)(total * EI_FRAGMENT);
+            if (len != previous_len || system_ms - previous_ms >= 500U ||
+                memcmp(previous, s->bytes, len)) {
+                memcpy(previous, s->bytes, len);
+                previous_len = len;
+                previous_ms = system_ms;
+            }
+#if EI_PDI_BENCH
+            if (ei_test_skip_ack_tx) { --ei_test_skip_ack_tx; return; }
+#endif
+        }
+        send_cpu_universal_ack(EI_RX_ID, EI_TYPE, status);
+        ++ei_ack_sent;
     }
 }
 
